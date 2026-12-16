@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            exe: ncview-rs.exe
+          - os: ubuntu-latest
+            exe: ncview-rs
+          - os: macos-latest
+            exe: ncview-rs
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev
+      # `static` builds netCDF-C and HDF5 from source, so no system NetCDF is needed.
+      - name: Test
+        run: cargo test --features static
+      - name: Build
+        run: cargo build --release --features static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncview-rs-${{ runner.os }}
+          path: target/release/${{ matrix.exe }}
