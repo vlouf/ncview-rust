@@ -30,7 +30,34 @@ ncview-rs [OPTIONS] [FILES]...
   -c, --colormap <NAME>      Initial colormap (see --list-colormaps)
       --colormap-dir <DIR>   Extra directory containing .ncmap files
       --list-colormaps       List available colormaps and exit
+      --header               Print an ncdump -h style header and exit (no window)
+      --dark                 Use the dark theme (light is the default)
 ```
+
+Wildcards such as `data_*.nc` are expanded by the program itself, so they also
+work in PowerShell and cmd. A file that cannot be opened is reported on stderr
+with a non-zero exit code before any window appears. Without `-v`, the viewer
+opens the highest-rank data variable, never a coordinate or bounds variable.
+
+### Keyboard
+
+| Key | Action |
+|---|---|
+| ← / → | Previous / next frame |
+| ↑ / ↓ | Previous / next index on the second free dimension |
+| Space | Play / pause (Shift+Space: backwards) |
+| [ / ] | Previous / next data variable |
+| c / C | Next / previous colormap |
+| i | Invert colormap |
+| r | Cycle range mode: global, per frame, manual |
+| 1 2 3 4 | Linear, low, high, log scaling |
+| f / s | Flip Y / smooth |
+| + / - / 0 | Zoom in / out / fit |
+| Tab | Show / hide the variable list |
+| h | File header |
+| Ctrl+S | Save PNG |
+| ? or F1 | Shortcut help |
+| q / Esc | Quit |
 
 ## Building
 
