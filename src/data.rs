@@ -2,10 +2,18 @@
 //! are given, variables whose first dimension is the record (unlimited)
 //! dimension are concatenated along it, as ncview does.
 
-use std::{collections::HashMap, fmt::Write, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
-use netcdf::{AttributeValue, Extent, Variable, types::NcVariableType};
+use netcdf::{
+    AttributeValue, Extent, NcTypeDescriptor, Variable,
+    types::{FloatType, NcVariableType},
+};
 
 use crate::calendar::TimeAxis;
 
@@ -13,16 +21,79 @@ use crate::calendar::TimeAxis;
 pub struct DimInfo {
     pub name: String,
     pub len: usize,
-    pub coord: Option<Vec<f64>>,
+    /// Shared between all variables that use this dimension.
+    pub coord: Option<Arc<Vec<f64>>>,
     pub units: Option<String>,
     pub time: Option<TimeAxis>,
+    pub geo: Option<Geo>,
+}
+
+/// A latitude or longitude axis, labelled with hemispheres (50°S, 145°E).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Geo {
+    /// `south`: the units count degrees southward (`degrees_south`).
+    Lat { south: bool },
+    /// `west`: the units count degrees westward (`degrees_west`).
+    Lon { west: bool },
+}
+
+impl Geo {
+    /// Recognise CF/udunits latitude and longitude units, falling back to the
+    /// standard name when the units are plain `degrees`.
+    pub fn detect(units: Option<&str>, standard_name: Option<&str>) -> Option<Self> {
+        let u: String = units
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        let dir = u.strip_prefix("degrees").or_else(|| u.strip_prefix("degree"));
+        match dir {
+            Some("north" | "n") => return Some(Self::Lat { south: false }),
+            Some("south" | "s") => return Some(Self::Lat { south: true }),
+            Some("east" | "e") => return Some(Self::Lon { west: false }),
+            Some("west" | "w") => return Some(Self::Lon { west: true }),
+            _ => {}
+        }
+        if dir == Some("") || u.is_empty() {
+            match standard_name {
+                Some("latitude") => return Some(Self::Lat { south: false }),
+                Some("longitude") => return Some(Self::Lon { west: false }),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn format(self, v: f64) -> String {
+        let (v, pos, neg) = match self {
+            Self::Lat { south } => (if south { -v } else { v }, "N", "S"),
+            Self::Lon { west } => {
+                // Degrees east, wrapped to (-180, 180].
+                let e = if west { -v } else { v };
+                let e = e - 360.0 * ((e + 180.0) / 360.0).ceil() + 360.0;
+                (e, "E", "W")
+            }
+        };
+        let hemi = if v > 0.0 && !(matches!(self, Self::Lon { .. }) && v == 180.0) {
+            pos
+        } else if v < 0.0 {
+            neg
+        } else {
+            ""
+        };
+        format!("{}°{hemi}", fmt_num(v.abs()))
+    }
 }
 
 impl DimInfo {
     pub fn label(&self, i: usize) -> String {
-        match (&self.coord, &self.time) {
-            (Some(c), Some(t)) if i < c.len() => t.format(c[i]),
-            (Some(c), None) if i < c.len() => format!("{} {}", fmt_num(c[i]), self.units.as_deref().unwrap_or("")),
+        match (&self.coord, &self.time, self.geo) {
+            (Some(c), Some(t), _) if i < c.len() => t.format(c[i]),
+            (Some(c), None, Some(g)) if i < c.len() => g.format(c[i]),
+            (Some(c), None, None) if i < c.len() => {
+                format!("{} {}", fmt_num(c[i]), self.units.as_deref().unwrap_or(""))
+            }
             _ => format!("{i}"),
         }
     }
@@ -32,13 +103,32 @@ impl DimInfo {
     }
 }
 
+/// What a variable is for, following CF conventions. Only `Data` variables
+/// are offered first; the rest describe the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarKind {
+    /// A field to look at.
+    Data,
+    /// 1D coordinate variable (same name as its dimension).
+    Coord,
+    /// Cell boundaries, named by another variable's `bounds` attribute.
+    Bounds,
+    /// Auxiliary coordinate (named in a `coordinates` attribute, or lat/lon).
+    Aux,
+    /// A single value (e.g. a station location).
+    Scalar,
+}
+
 #[derive(Clone, Debug)]
 pub struct VarInfo {
     pub path: String,
     pub long_name: Option<String>,
     pub units: Option<String>,
     pub dims: Vec<DimInfo>,
+    pub kind: VarKind,
     concat: bool,
+    /// Stored as float32 with no packing: read and mask as f32 directly.
+    native_f32: bool,
     missing: Vec<f64>,
     valid_min: Option<f64>,
     valid_max: Option<f64>,
@@ -55,7 +145,31 @@ impl VarInfo {
         s
     }
 
-    fn unpack(&self, raw: &mut [f64]) -> Vec<f32> {
+    /// Mask fill/missing values and out-of-range values in place (f32 path).
+    fn mask_f32(&self, data: &mut [f32]) {
+        let miss: Vec<f32> = self.missing.iter().filter(|m| !m.is_nan()).map(|&m| m as f32).collect();
+        let lo = self.valid_min.map_or(f32::NEG_INFINITY, |v| v as f32);
+        let hi = self.valid_max.map_or(f32::INFINITY, |v| v as f32);
+        if miss.is_empty() && lo == f32::NEG_INFINITY && hi == f32::INFINITY {
+            return; // NaN is already NaN
+        }
+        for v in data {
+            let x = *v;
+            if x.is_nan() {
+                continue;
+            }
+            let bad = x < lo
+                || x > hi
+                || miss
+                    .iter()
+                    .any(|&m| x == m || (m.abs() > 1e30 && (x - m).abs() <= m.abs() * 1e-6));
+            if bad {
+                *v = f32::NAN;
+            }
+        }
+    }
+
+    fn unpack(&self, raw: &[f64]) -> Vec<f32> {
         raw.iter()
             .map(|&v| {
                 let bad = v.is_nan()
@@ -80,12 +194,50 @@ pub struct Slice {
     pub nx: usize,
     pub ny: usize,
     pub data: Vec<f32>,
+    /// Finite min/max, computed once; `None` when every value is missing.
+    range: Option<(f64, f64)>,
 }
 
 impl Slice {
-    pub fn range(&self) -> Option<(f64, f64)> {
-        finite_range(&self.data)
+    pub fn new(nx: usize, ny: usize, data: Vec<f32>) -> Self {
+        let range = finite_range(&data);
+        Self { nx, ny, data, range }
     }
+
+    pub fn range(&self) -> Option<(f64, f64)> {
+        self.range
+    }
+}
+
+/// Transpose a row-major `rows × cols` array into `cols × rows`, in tiles
+/// so both sides stay in cache on large grids.
+fn transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    const B: usize = 32;
+    let mut out = vec![0.0; src.len()];
+    for r0 in (0..rows).step_by(B) {
+        for c0 in (0..cols).step_by(B) {
+            for r in r0..(r0 + B).min(rows) {
+                for c in c0..(c0 + B).min(cols) {
+                    out[c * rows + r] = src[r * cols + c];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The variable to show first: the highest-rank data variable, never a
+/// coordinate, bounds or auxiliary variable unless there is nothing else.
+pub fn default_var(vars: &[VarInfo]) -> Option<usize> {
+    let best_data = vars
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.kind == VarKind::Data)
+        .max_by_key(|&(i, v)| (v.dims.len(), std::cmp::Reverse(i)))
+        .map(|(i, _)| i);
+    best_data
+        .or_else(|| vars.iter().position(|v| v.kind == VarKind::Aux && v.dims.len() >= 2))
+        .or_else(|| (!vars.is_empty()).then_some(0))
 }
 
 pub fn finite_range(data: &[f32]) -> Option<(f64, f64)> {
@@ -137,6 +289,19 @@ impl Dataset {
         let mut var_paths = vec![];
         collect_var_paths(ds.files[0].root().as_ref(), "", &mut var_paths);
 
+        // Names other variables point at as cell bounds or auxiliary coordinates.
+        let (mut bounds, mut aux) = (HashSet::new(), HashSet::new());
+        for path in &var_paths {
+            let Some(var) = ds.files[0].variable(path) else {
+                continue;
+            };
+            bounds.extend(attr_string(&var, "bounds"));
+            bounds.extend(attr_string(&var, "climatology"));
+            if let Some(c) = attr_string(&var, "coordinates") {
+                aux.extend(c.split_whitespace().map(str::to_string));
+            }
+        }
+
         for path in var_paths {
             let Some(var) = ds.files[0].variable(&path) else {
                 continue;
@@ -159,7 +324,9 @@ impl Dataset {
                 }
                 dims.push(info);
             }
-            ds.vars.push(var_info(&var, path, dims, concat));
+            let mut vi = var_info(&var, path, dims, concat);
+            vi.kind = classify(&var, &vi, &bounds, &aux);
+            ds.vars.push(vi);
         }
         ds.header = header_text(&ds.files[0], &ds.paths);
         Ok(ds)
@@ -187,16 +354,19 @@ impl Dataset {
             } else {
                 read(&self.files[0])
             };
+            let coord = coord.map(Arc::new);
             let units = attr_string(&v, "units");
             let time = units
                 .as_deref()
                 .and_then(|u| TimeAxis::parse(u, attr_string(&v, "calendar").as_deref()));
+            let geo = Geo::detect(units.as_deref(), attr_string(&v, "standard_name").as_deref());
             return DimInfo {
                 name: name.into(),
                 len,
                 coord,
                 units,
                 time,
+                geo,
             };
         }
         DimInfo {
@@ -205,13 +375,25 @@ impl Dataset {
             coord: None,
             units: None,
             time: None,
+            geo: None,
         }
     }
 
     /// Read a hyperslab; `count[k] == 1` for fixed dims. Concatenated
     /// variables are split across files along dimension 0.
     fn read(&self, vi: &VarInfo, start: &[usize], count: &[usize]) -> Result<Vec<f32>> {
-        let mut raw: Vec<f64> = Vec::with_capacity(count.iter().product());
+        if vi.native_f32 {
+            let mut data: Vec<f32> = self.read_parts(vi, start, count)?;
+            vi.mask_f32(&mut data);
+            Ok(data)
+        } else {
+            let raw: Vec<f64> = self.read_parts(vi, start, count)?;
+            Ok(vi.unpack(&raw))
+        }
+    }
+
+    fn read_parts<T: NcTypeDescriptor + Copy>(&self, vi: &VarInfo, start: &[usize], count: &[usize]) -> Result<Vec<T>> {
+        let mut raw: Vec<T> = Vec::with_capacity(count.iter().product());
         if !vi.concat {
             raw = read_raw(&self.files[0], &vi.path, start, count)?;
         } else {
@@ -226,10 +408,10 @@ impl Dataset {
                 let mut ct = count.to_vec();
                 st[0] = lo - fs;
                 ct[0] = hi - lo;
-                raw.extend(read_raw(f, &vi.path, &st, &ct)?);
+                raw.extend(read_raw::<T>(f, &vi.path, &st, &ct)?);
             }
         }
-        Ok(vi.unpack(&mut raw))
+        Ok(raw)
     }
 
     /// 2D slice with `x`/`y` spanning full dims and other dims fixed at `idx`.
@@ -244,10 +426,9 @@ impl Dataset {
         let mut data = self.read(vi, &start, &count)?;
         if x < y {
             // Stored as [x][y]; transpose to [y][x].
-            let src = std::mem::take(&mut data);
-            data = (0..ny * nx).map(|k| src[(k % nx) * ny + k / nx]).collect();
+            data = transpose(&data, nx, ny);
         }
-        Ok(Slice { nx, ny, data })
+        Ok(Slice::new(nx, ny, data))
     }
 
     /// 1D profile along `dim` with other dims fixed at `idx`.
@@ -281,12 +462,42 @@ impl Dataset {
     }
 }
 
-fn read_raw(f: &netcdf::File, path: &str, start: &[usize], count: &[usize]) -> Result<Vec<f64>> {
+fn read_raw<T: NcTypeDescriptor + Copy>(
+    f: &netcdf::File,
+    path: &str,
+    start: &[usize],
+    count: &[usize],
+) -> Result<Vec<T>> {
     let v = f
         .variable(path)
         .with_context(|| format!("variable {path} missing in {:?}", f.path()))?;
     let ext: Vec<Extent> = start.iter().zip(count).map(|(&s, &c)| (s..s + c).into()).collect();
-    Ok(v.get_values::<f64, _>(ext)?)
+    Ok(v.get_values::<T, _>(ext)?)
+}
+
+fn classify(var: &Variable, vi: &VarInfo, bounds: &HashSet<String>, aux: &HashSet<String>) -> VarKind {
+    let leaf = vi.path.rsplit('/').next().unwrap_or(&vi.path);
+    let size: usize = vi.dims.iter().map(|d| d.len).product();
+    if vi.dims.len() == 1 && vi.dims[0].name == leaf {
+        return VarKind::Coord;
+    }
+    if bounds.contains(leaf) || bounds.contains(&vi.path) || leaf.ends_with("_bnds") || leaf.ends_with("_bounds") {
+        return VarKind::Bounds;
+    }
+    let std_name = attr_string(var, "standard_name").unwrap_or_default();
+    let units = vi.units.as_deref().unwrap_or_default();
+    let latlon = matches!(
+        std_name.as_str(),
+        "latitude" | "longitude" | "grid_latitude" | "grid_longitude"
+    ) || units.starts_with("degrees_north")
+        || units.starts_with("degrees_east");
+    if aux.contains(leaf) || aux.contains(&vi.path) || latlon {
+        return VarKind::Aux;
+    }
+    if size <= 1 {
+        return VarKind::Scalar;
+    }
+    VarKind::Data
 }
 
 fn collect_var_paths(group: Option<&netcdf::Group>, prefix: &str, out: &mut Vec<String>) {
@@ -327,17 +538,21 @@ fn var_info(var: &Variable, path: String, dims: Vec<DimInfo>, concat: bool) -> V
     } else {
         (num("valid_min").first().copied(), num("valid_max").first().copied())
     };
+    let scale = num("scale_factor").first().copied().unwrap_or(1.0);
+    let offset = num("add_offset").first().copied().unwrap_or(0.0);
     VarInfo {
         long_name: attr_string(var, "long_name"),
         units: attr_string(var, "units"),
         path,
         dims,
+        kind: VarKind::Data,
         concat,
+        native_f32: var.vartype() == NcVariableType::Float(FloatType::F32) && scale == 1.0 && offset == 0.0,
         missing,
         valid_min,
         valid_max,
-        scale: num("scale_factor").first().copied().unwrap_or(1.0),
-        offset: num("add_offset").first().copied().unwrap_or(0.0),
+        scale,
+        offset,
     }
 }
 
@@ -446,9 +661,25 @@ mod tests {
         f.add_unlimited_dimension("time").unwrap();
         f.add_dimension("lat", 2).unwrap();
         f.add_dimension("lon", 3).unwrap();
+        f.add_dimension("nv", 2).unwrap();
         let mut t = f.add_variable::<f64>("time", &["time"]).unwrap();
         t.put_attribute("units", "days since 2000-01-01").unwrap();
+        t.put_attribute("bounds", "time_bnds").unwrap();
         t.put_values(&[t0, t0 + 1.0], 0..2).unwrap();
+        // Listed first so a naive "first 2D variable" pick would choose it.
+        let mut tb = f.add_variable::<f64>("time_bnds", &["time", "nv"]).unwrap();
+        tb.put_values(&[t0, t0 + 1.0, t0 + 1.0, t0 + 2.0], (0..2, 0..2))
+            .unwrap();
+        let mut lat = f.add_variable::<f32>("lat2d", &["lat", "lon"]).unwrap();
+        lat.put_attribute("standard_name", "latitude").unwrap();
+        lat.put_values(&[0f32; 6], (0..2, 0..3)).unwrap();
+        let mut sst = f.add_variable::<f32>("sst", &["time", "lat", "lon"]).unwrap();
+        sst.put_attribute("_FillValue", -1f32).unwrap();
+        sst.put_values(
+            &[1f32, -1.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+            (0..2, 0..2, 0..3),
+        )
+        .unwrap();
         let mut v = f.add_variable::<i16>("tas", &["time", "lat", "lon"]).unwrap();
         v.put_attribute("scale_factor", 0.5f32).unwrap();
         v.put_attribute("_FillValue", -999i16).unwrap();
@@ -484,6 +715,55 @@ mod tests {
 
         let ts = ds.series(vi, 0, &[0, 0, 1]).unwrap();
         assert_eq!(ts, vec![0.5, 3.5, 10.5, 13.5]);
+
+        // CF classification and the default variable (highest-rank data var, first wins).
+        let kind = |n: &str| ds.vars.iter().find(|v| v.path == n).unwrap().kind;
+        assert_eq!(kind("time"), VarKind::Coord);
+        assert_eq!(kind("time_bnds"), VarKind::Bounds);
+        assert_eq!(kind("lat2d"), VarKind::Aux);
+        assert_eq!(kind("tas"), VarKind::Data);
+        assert_eq!(ds.vars[default_var(&ds.vars).unwrap()].path, "sst");
+
+        // Native float32 path masks the fill value.
+        let si = ds.vars.iter().position(|v| v.path == "sst").unwrap();
+        let s = ds.slice(si, 2, 1, &[0, 0, 0]).unwrap();
+        assert_eq!(s.data[0], 1.0);
+        assert!(s.data[1].is_nan());
+        assert_eq!(s.range(), Some((1.0, 6.0)));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn geographic_labels() {
+        let lat = Geo::detect(Some("degrees_north"), None).unwrap();
+        assert_eq!(lat.format(-50.0), "50°S");
+        assert_eq!(lat.format(0.0), "0°");
+        assert_eq!(lat.format(12.5), "12.5°N");
+        let lon = Geo::detect(Some("degrees_east"), None).unwrap();
+        assert_eq!(lon.format(145.0), "145°E");
+        assert_eq!(lon.format(180.0), "180°");
+        assert_eq!(lon.format(270.0), "90°W");
+        assert_eq!(lon.format(-10.0), "10°W");
+        // udunits: degrees_west counts westward.
+        let west = Geo::detect(Some("degrees West"), None).unwrap();
+        assert_eq!(west.format(90.0), "90°W");
+        assert_eq!(
+            Geo::detect(Some("degrees"), Some("longitude")),
+            Some(Geo::Lon { west: false })
+        );
+        assert_eq!(Geo::detect(Some("degreesN"), None), Some(Geo::Lat { south: false }));
+        assert_eq!(Geo::detect(Some("m"), Some("latitude")), None);
+    }
+
+    #[test]
+    fn tiled_transpose_matches_naive() {
+        let (rows, cols) = (70, 45);
+        let src: Vec<f32> = (0..rows * cols).map(|k| k as f32).collect();
+        let t = transpose(&src, rows, cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(t[c * rows + r], src[r * cols + c]);
+            }
+        }
     }
 }

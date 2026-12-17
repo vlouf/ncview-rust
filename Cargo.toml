@@ -11,9 +11,17 @@ clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui_plot = "0.39"
+# CPU renderer (no OpenGL), for ssh -X and machines without a GL driver.
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+winit = "0.30"
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
 netcdf = "0.12"
 png = "0.18.1"
 rfd = "0.18.0"
+
+# Direct X11 output for the CPU renderer: sends only the changed parts of the window.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = "0.13"
 
 [features]
 # Build netCDF-C and HDF5 from source and link statically (self-contained binary, needs cmake).

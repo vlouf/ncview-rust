@@ -30,7 +30,45 @@ ncview-rs [OPTIONS] [FILES]...
   -c, --colormap <NAME>      Initial colormap (see --list-colormaps)
       --colormap-dir <DIR>   Extra directory containing .ncmap files
       --list-colormaps       List available colormaps and exit
+      --header               Print an ncdump -h style header and exit (no window)
+      --dark                 Use the dark theme (light is the default)
+      --renderer <MODE>      auto (default), gl or software
 ```
+
+### Remote use (`ssh -X`) and machines without OpenGL
+
+The window can be drawn two ways: with OpenGL, or with a built-in CPU renderer
+that needs no OpenGL at all. `--renderer auto` picks the CPU renderer when the
+X display is forwarded (`DISPLAY=localhost:10.0` and similar, as set by
+`ssh -X`), and falls back to it when OpenGL cannot start. Over X11 the CPU
+renderer sends only the parts of the window that changed, so moving the mouse
+or stepping through frames stays light on the network. Set
+`NCVIEW_PROFILE=1` to print per-frame timings to stderr.
+
+Wildcards such as `data_*.nc` are expanded by the program itself, so they also
+work in PowerShell and cmd. A file that cannot be opened is reported on stderr
+with a non-zero exit code before any window appears. Without `-v`, the viewer
+opens the highest-rank data variable, never a coordinate or bounds variable.
+
+### Keyboard
+
+| Key | Action |
+|---|---|
+| ← / → | Previous / next frame |
+| ↑ / ↓ | Previous / next index on the second free dimension |
+| Space | Play / pause (Shift+Space: backwards) |
+| [ / ] | Previous / next data variable |
+| c / C | Next / previous colormap |
+| i | Invert colormap |
+| r | Cycle range mode: global, per frame, manual |
+| 1 2 3 4 | Linear, low, high, log scaling |
+| f / s | Flip Y / smooth |
+| + / - / 0 | Zoom in / out / fit |
+| Tab | Show / hide the variable list |
+| h | File header |
+| Ctrl+S | Save PNG |
+| ? or F1 | Shortcut help |
+| q / Esc | Quit |
 
 ## Building
 

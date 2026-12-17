@@ -10,11 +10,13 @@ use egui_plot::{Line, Plot};
 
 use crate::{
     colormap::{Colormap, Mapper, Transform},
-    data::{Slice, VarInfo, fmt_num},
+    data::{Dataset, Slice, VarInfo, VarKind, default_var, fmt_num},
     worker::{Meta, Request, Response, SliceKey, Worker},
 };
 
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Drawn for missing values: neutral, and distinct from the ends of most colormaps.
+const MISSING_RGB: [u8; 3] = [128, 128, 128];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RangeMode {
@@ -23,11 +25,74 @@ enum RangeMode {
     Manual,
 }
 
+impl RangeMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::Frame => "Per frame",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
 pub struct Options {
-    pub paths: Vec<PathBuf>,
+    pub dataset: Option<Dataset>,
     pub var: Option<String>,
     pub colormaps: Vec<Colormap>,
     pub colormap: Option<String>,
+    pub dark: bool,
+}
+
+/// Keyboard shortcuts, shown by `?`.
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Left / Right", "Previous / next frame"),
+    ("Up / Down", "Previous / next index on the second free dimension"),
+    ("Space", "Play / pause (Shift+Space: backwards)"),
+    ("[ / ]", "Previous / next data variable"),
+    ("c / C", "Next / previous colormap"),
+    ("i", "Invert colormap"),
+    ("r", "Cycle range mode: global, per frame, manual"),
+    ("1 2 3 4", "Linear, low, high, log scaling"),
+    ("f / s", "Flip Y / smooth"),
+    ("+ / - / 0", "Zoom in / out / fit"),
+    ("Tab", "Show / hide the variable list"),
+    ("h", "File header"),
+    ("Ctrl+S", "Save PNG"),
+    ("? / F1", "This help"),
+    ("q / Esc", "Quit"),
+];
+
+/// Variables grouped for the sidebar: data variables by dimensions, then
+/// everything that describes the grid.
+struct Groups {
+    data: Vec<(String, Vec<usize>)>,
+    other: Vec<usize>,
+}
+
+impl Groups {
+    fn new(vars: &[VarInfo]) -> Self {
+        let mut data: Vec<(String, Vec<usize>)> = vec![];
+        let mut other = vec![];
+        for (i, v) in vars.iter().enumerate() {
+            if v.kind != VarKind::Data {
+                other.push(i);
+                continue;
+            }
+            let key = v.dims.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(" × ");
+            match data.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, list)) => list.push(i),
+                None => data.push((key, vec![i])),
+            }
+        }
+        // Highest-rank fields first.
+        data.sort_by_key(|(_, list)| std::cmp::Reverse(vars[list[0]].dims.len()));
+        Self { data, other }
+    }
+
+    /// Data variables in sidebar order, for `[` / `]`.
+    fn data_order(&self) -> Vec<usize> {
+        self.data.iter().flat_map(|(_, l)| l.iter().copied()).collect()
+    }
 }
 
 struct Series {
@@ -39,7 +104,8 @@ struct Series {
 
 pub struct App {
     worker: Option<Worker>,
-    meta: Option<Meta>,
+    meta: Option<Arc<Meta>>,
+    groups: Groups,
     initial_var: Option<String>,
     error: Option<String>,
 
@@ -55,6 +121,8 @@ pub struct App {
     invert: bool,
     range_mode: RangeMode,
     range: (f64, f64),
+    /// The next slice sets the range (new variable or axes, before the scan lands).
+    range_from_next: bool,
     smooth: bool,
     flip_y: bool,
 
@@ -62,6 +130,7 @@ pub struct App {
     pending: Option<SliceKey>,
     cache: HashMap<SliceKey, Arc<Slice>>,
     cache_order: VecDeque<SliceKey>,
+    cache_bytes: usize,
     texture: Option<TextureHandle>,
     texture_dirty: bool,
 
@@ -77,10 +146,18 @@ pub struct App {
     series_dim: usize,
     series: Option<Series>,
     show_info: bool,
+    show_help: bool,
+    show_sidebar: bool,
+    title: String,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context, opts: Options) -> Self {
+        ctx.set_theme(if opts.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
         let cmap = opts
             .colormap
             .and_then(|n| opts.colormaps.iter().position(|c| c.name == n))
@@ -88,6 +165,7 @@ impl App {
         let mut app = Self {
             worker: None,
             meta: None,
+            groups: Groups::new(&[]),
             initial_var: opts.var,
             error: None,
             var: None,
@@ -101,12 +179,14 @@ impl App {
             invert: false,
             range_mode: RangeMode::Global,
             range: (0.0, 1.0),
+            range_from_next: true,
             smooth: false,
             flip_y: true,
             slice: None,
             pending: None,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            cache_bytes: 0,
             texture: None,
             texture_dirty: false,
             zoom: 1.0,
@@ -119,15 +199,19 @@ impl App {
             series_dim: 0,
             series: None,
             show_info: false,
+            show_help: false,
+            show_sidebar: true,
+            title: String::new(),
         };
-        if !opts.paths.is_empty() {
-            app.open(ctx, opts.paths);
+        if let Some(ds) = opts.dataset {
+            app.worker = Some(Worker::with_dataset(ds, ctx.clone()));
         }
         app
     }
 
     fn open(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         self.meta = None;
+        self.groups = Groups::new(&[]);
         self.var = None;
         self.slice = None;
         self.pending = None;
@@ -135,6 +219,7 @@ impl App {
         self.series = None;
         self.cache.clear();
         self.cache_order.clear();
+        self.cache_bytes = 0;
         self.error = None;
         self.worker = Some(Worker::spawn(paths, ctx.clone()));
     }
@@ -166,6 +251,9 @@ impl App {
         let nd = self.vars()[v].dims.len();
         self.anim_dim = (0..nd).find(|&d| nd > 1 && d != self.x && d != self.y);
         self.series_dim = self.anim_dim.unwrap_or(self.x);
+        self.range_from_next = self.range_mode != RangeMode::Manual;
+        // The slice goes first so the image appears before the range scan finishes.
+        self.request_slice();
         if nd >= 2 && self.range_mode == RangeMode::Global {
             self.send(Request::Scan {
                 var: v,
@@ -173,7 +261,23 @@ impl App {
                 y: self.y,
             });
         }
-        self.request_slice();
+    }
+
+    fn set_range_mode(&mut self, mode: RangeMode) {
+        if mode == self.range_mode {
+            return;
+        }
+        self.range_mode = mode;
+        match mode {
+            RangeMode::Global => self.axes_changed(),
+            RangeMode::Frame => {
+                if let Some(r) = self.slice.as_ref().and_then(|(_, s)| s.range()) {
+                    self.range = r;
+                    self.texture_dirty = true;
+                }
+            }
+            RangeMode::Manual => {}
+        }
     }
 
     fn send(&self, r: Request) {
@@ -218,10 +322,11 @@ impl App {
     }
 
     fn show_slice(&mut self, key: SliceKey, s: Arc<Slice>) {
-        if (self.range_mode == RangeMode::Frame || self.slice.is_none() && self.range_mode != RangeMode::Manual)
+        if (self.range_mode == RangeMode::Frame || self.range_from_next)
             && let Some(r) = s.range()
         {
             self.range = r;
+            self.range_from_next = false;
         }
         self.slice = Some((key, s));
         self.texture_dirty = true;
@@ -229,11 +334,15 @@ impl App {
 
     fn cache_insert(&mut self, key: SliceKey, s: Arc<Slice>) {
         let bytes = |s: &Slice| s.data.len() * 4;
-        let mut total: usize = self.cache.values().map(|s| bytes(s)).sum::<usize>() + bytes(&s);
-        while total > CACHE_BYTES {
+        if let Some(old) = self.cache.remove(&key) {
+            self.cache_bytes -= bytes(&old);
+            self.cache_order.retain(|k| k != &key);
+        }
+        self.cache_bytes += bytes(&s);
+        while self.cache_bytes > CACHE_BYTES {
             let Some(old) = self.cache_order.pop_front() else { break };
             if let Some(o) = self.cache.remove(&old) {
-                total -= bytes(&o);
+                self.cache_bytes -= bytes(&o);
             }
         }
         self.cache_order.push_back(key.clone());
@@ -250,10 +359,9 @@ impl App {
                         .initial_var
                         .take()
                         .and_then(|n| meta.vars.iter().position(|v| v.path == n))
-                        .or_else(|| meta.vars.iter().position(|v| v.dims.len() >= 2))
-                        .or_else(|| meta.vars.iter().position(|v| !is_coord(v)))
-                        .or_else(|| (!meta.vars.is_empty()).then_some(0));
-                    self.meta = Some(meta);
+                        .or_else(|| default_var(&meta.vars));
+                    self.groups = Groups::new(&meta.vars);
+                    self.meta = Some(Arc::new(meta));
                     if let Some(v) = first {
                         self.select_var(v);
                     }
@@ -282,6 +390,7 @@ impl App {
                         && let Some(r) = range
                     {
                         self.range = r;
+                        self.range_from_next = false;
                         self.texture_dirty = true;
                     }
                 }
@@ -296,7 +405,7 @@ impl App {
             max: self.range.1,
             transform: self.transform,
             invert: self.invert,
-            missing: [0, 0, 0],
+            missing: MISSING_RGB,
         }
     }
 
@@ -452,31 +561,16 @@ impl App {
             ui.separator();
 
             ui.label("Range:");
-            let prev_mode = self.range_mode;
+            let mut mode = self.range_mode;
             egui::ComboBox::from_id_salt("rmode")
-                .selected_text(match self.range_mode {
-                    RangeMode::Global => "Global",
-                    RangeMode::Frame => "Per frame",
-                    RangeMode::Manual => "Manual",
-                })
+                .selected_text(mode.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.range_mode, RangeMode::Global, "Global")
+                    ui.selectable_value(&mut mode, RangeMode::Global, RangeMode::Global.label())
                         .on_hover_text("Sampled over up to 10 frames");
-                    ui.selectable_value(&mut self.range_mode, RangeMode::Frame, "Per frame");
-                    ui.selectable_value(&mut self.range_mode, RangeMode::Manual, "Manual");
+                    ui.selectable_value(&mut mode, RangeMode::Frame, RangeMode::Frame.label());
+                    ui.selectable_value(&mut mode, RangeMode::Manual, RangeMode::Manual.label());
                 });
-            if prev_mode != self.range_mode {
-                match self.range_mode {
-                    RangeMode::Global => self.axes_changed(),
-                    RangeMode::Frame => {
-                        if let Some(r) = self.slice.as_ref().and_then(|(_, s)| s.range()) {
-                            self.range = r;
-                            self.texture_dirty = true;
-                        }
-                    }
-                    RangeMode::Manual => {}
-                }
-            }
+            self.set_range_mode(mode);
             let speed = ((self.range.1 - self.range.0).abs() / 200.0).max(1e-9);
             let r0 = ui.add(
                 egui::DragValue::new(&mut self.range.0)
@@ -507,27 +601,39 @@ impl App {
     }
 
     fn var_list(&mut self, ui: &mut egui::Ui) {
-        let mut groups: Vec<(String, Vec<usize>)> = vec![];
-        for (i, v) in self.vars().iter().enumerate() {
-            let key = v.dims.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(" × ");
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, list)) => list.push(i),
-                None => groups.push((key, vec![i])),
-            }
-        }
+        let Some(meta) = self.meta.clone() else { return };
+        let vars = &meta.vars;
         let mut pick = None;
+        let current = self.var;
+        let item = |ui: &mut egui::Ui, i: usize, pick: &mut Option<usize>| {
+            let v = &vars[i];
+            if ui
+                .selectable_label(current == Some(i), &v.path)
+                .on_hover_text(v.title())
+                .clicked()
+            {
+                *pick = Some(i);
+            }
+        };
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (key, list) in &groups {
+            for (key, list) in &self.groups.data {
                 egui::CollapsingHeader::new(key).default_open(true).show(ui, |ui| {
                     for &i in list {
-                        let v = &self.vars()[i];
-                        let r = ui.selectable_label(self.var == Some(i), &v.path);
-                        if r.on_hover_text(v.title()).clicked() {
-                            pick = Some(i);
-                        }
+                        item(ui, i, &mut pick);
                     }
                 });
+            }
+            if !self.groups.other.is_empty() {
+                // Starts open when the selection lives here (e.g. `-v lat`) or there is no data variable.
+                let open = self.groups.data.is_empty() || current.is_some_and(|c| self.groups.other.contains(&c));
+                egui::CollapsingHeader::new("Coordinates")
+                    .default_open(open)
+                    .show(ui, |ui| {
+                        for &i in &self.groups.other {
+                            item(ui, i, &mut pick);
+                        }
+                    });
             }
         });
         if let Some(i) = pick {
@@ -536,7 +642,10 @@ impl App {
     }
 
     fn dim_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(vi) = self.cur().cloned() else { return };
+        let Some(meta) = self.meta.clone() else { return };
+        let Some(vi) = self.var.map(|v| &meta.vars[v]) else {
+            return;
+        };
         ui.heading(vi.title());
         if vi.dims.len() < 2 {
             return;
@@ -640,13 +749,32 @@ impl App {
         }
 
         let img_rect = Rect::from_center_size(area.center() + self.pan, fit * self.zoom);
-        painter.rect_filled(area, 0.0, Color32::from_gray(30));
+        painter.rect_filled(area, 0.0, ui.visuals().extreme_bg_color);
         painter.with_clip_rect(area).image(
             tex.id(),
             img_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+        if s.range().is_none() {
+            let vi = &self.vars()[key.var];
+            let at: Vec<String> = vi
+                .dims
+                .iter()
+                .enumerate()
+                .filter(|&(d, _)| d != key.x && d != key.y)
+                .map(|(d, di)| format!("{} = {}", di.name, di.label(key.idx[d]).trim_end()))
+                .collect();
+            let msg = if at.is_empty() {
+                "All values missing".to_string()
+            } else {
+                format!("All values missing at {}", at.join(", "))
+            };
+            let galley = painter.layout_no_wrap(msg, egui::FontId::proportional(16.0), Color32::WHITE);
+            let r = Rect::from_center_size(area.center(), galley.size() + Vec2::new(24.0, 14.0));
+            painter.rect_filled(r, 6.0, Color32::from_black_alpha(170));
+            painter.galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        }
 
         let to_cell = |p: Pos2| -> Option<(usize, usize)> {
             if !img_rect.contains(p) {
@@ -759,7 +887,9 @@ impl App {
 
     fn plot_panel(&mut self, ui: &mut egui::Ui) {
         let Some(series) = &self.series else { return };
-        let Some(vi) = self.vars().get(series.var) else { return };
+        let Some(vi) = self.meta.as_ref().and_then(|m| m.vars.get(series.var)) else {
+            return;
+        };
         let dim = &vi.dims[series.dim];
         let mut choose = None;
         ui.horizontal(|ui| {
@@ -808,23 +938,27 @@ impl App {
     }
 }
 
-fn is_coord(v: &VarInfo) -> bool {
-    v.dims.len() == 1 && v.dims[0].name == v.path
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_root(ui);
+    }
+}
+
+impl App {
+    /// The whole window, for either renderer (OpenGL through eframe, or the CPU one in `soft`).
+    pub fn ui_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_worker();
         self.handle_keys(&ctx);
         self.animate(&ctx);
         self.update_texture(&ctx);
+        self.update_title(&ctx);
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(e) = &self.error {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                    ui.colored_label(ui.visuals().error_fg_color, e);
                 } else if let Some(m) = &self.meta {
                     let files = m
                         .paths
@@ -836,13 +970,18 @@ impl eframe::App for App {
                     ui.separator();
                     ui.monospace(&self.hover);
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("? for shortcuts");
+                });
             });
         });
-        egui::Panel::left("vars")
-            .resizable(true)
-            .default_size(220.0)
-            .min_size(160.0)
-            .show(ui, |ui| self.var_list(ui));
+        if self.show_sidebar {
+            egui::Panel::left("vars")
+                .resizable(true)
+                .default_size(220.0)
+                .min_size(160.0)
+                .show(ui, |ui| self.var_list(ui));
+        }
 
         let one_d = self.cur().is_some_and(|v| v.dims.len() == 1);
         if self.series.is_some() && !one_d {
@@ -861,40 +1000,184 @@ impl eframe::App for App {
             }
         });
 
-        if self.show_info {
-            let header = self.meta.as_ref().map(|m| m.header.clone()).unwrap_or_default();
+        if self.show_info
+            && let Some(meta) = self.meta.clone()
+        {
             egui::Window::new("File info")
                 .open(&mut self.show_info)
                 .default_size([600.0, 500.0])
                 .show(&ctx, |ui| {
-                    egui::ScrollArea::both().show(ui, |ui| ui.monospace(header));
+                    egui::ScrollArea::both().show(ui, |ui| ui.monospace(meta.header.as_str()));
+                });
+        }
+        if self.show_help {
+            egui::Window::new("Keyboard shortcuts")
+                .open(&mut self.show_help)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    egui::Grid::new("keys")
+                        .num_columns(2)
+                        .spacing([24.0, 6.0])
+                        .show(ui, |ui| {
+                            for (k, what) in SHORTCUTS {
+                                ui.strong(*k);
+                                ui.label(*what);
+                                ui.end_row();
+                            }
+                        });
                 });
         }
     }
 }
 
 impl App {
+    /// Window title: file, variable and current frame, so several windows are
+    /// easy to tell apart in the taskbar.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let mut title = String::from("ncview-rs");
+        if let Some(m) = &self.meta {
+            if let Some(f) = m.paths.first().and_then(|p| p.file_name()) {
+                title = format!("{} - ncview-rs", f.to_string_lossy());
+            }
+            if let Some(v) = self.var.map(|v| &m.vars[v]) {
+                let mut at: Vec<String> = vec![];
+                for (d, di) in v.dims.iter().enumerate() {
+                    if d != self.x && d != self.y && v.dims.len() > 1 {
+                        at.push(format!("{} = {}", di.name, di.label(self.idx[d]).trim_end()));
+                    }
+                }
+                let at = if at.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", at.join(", "))
+                };
+                title = format!("{}{at} - {title}", v.path);
+            }
+        }
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// Second free (non-display) dimension, stepped with ↑/↓.
+    fn level_dim(&self) -> Option<usize> {
+        let v = self.cur()?;
+        (0..v.dims.len()).find(|&d| d != self.x && d != self.y && Some(d) != self.anim_dim)
+    }
+
+    fn step_level(&mut self, delta: i64) {
+        let Some(d) = self.level_dim() else { return };
+        let Some(len) = self.cur().map(|v| v.dims[d].len as i64) else {
+            return;
+        };
+        self.idx[d] = (self.idx[d] as i64 + delta).rem_euclid(len) as usize;
+        self.request_slice();
+    }
+
+    fn step_var(&mut self, delta: i64) {
+        let order = self.groups.data_order();
+        if order.is_empty() {
+            return;
+        }
+        let pos = self.var.and_then(|v| order.iter().position(|&i| i == v));
+        let next = match pos {
+            Some(p) => order[(p as i64 + delta).rem_euclid(order.len() as i64) as usize],
+            None => order[0],
+        };
+        self.select_var(next);
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        let z = (self.zoom * factor).clamp(0.1, 200.0);
+        self.pan *= z / self.zoom;
+        self.zoom = z;
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (space, left, right) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-            )
+        let (keys, text, mods) = ctx.input(|i| {
+            let keys: Vec<egui::Key> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            let text: String = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (keys, text, i.modifiers)
         });
-        if space {
-            self.playing = if self.playing == 0 { 1 } else { 0 };
+
+        for key in keys {
+            use egui::Key;
+            match key {
+                Key::ArrowLeft | Key::ArrowRight => {
+                    self.playing = 0;
+                    self.step(if key == Key::ArrowLeft { -1 } else { 1 });
+                }
+                // Up moves to the next index, like a spin box.
+                Key::ArrowUp => self.step_level(1),
+                Key::ArrowDown => self.step_level(-1),
+                Key::Space => {
+                    let dir = if mods.shift { -1 } else { 1 };
+                    self.playing = if self.playing == dir { 0 } else { dir };
+                }
+                Key::Tab => self.show_sidebar = !self.show_sidebar,
+                Key::F1 => self.show_help = !self.show_help,
+                Key::S if mods.command => self.save_png(),
+                Key::Escape if self.show_help || self.show_info => {
+                    self.show_help = false;
+                    self.show_info = false;
+                }
+                Key::Escape => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                _ => {}
+            }
         }
-        if left {
-            self.playing = 0;
-            self.step(-1);
+        if mods.command {
+            return; // Ctrl+<letter> is a shortcut, not text.
         }
-        if right {
-            self.playing = 0;
-            self.step(1);
+        let before = (self.cmap, self.invert, self.transform, self.smooth, self.flip_y);
+        for c in text.chars() {
+            match c {
+                '[' => self.step_var(-1),
+                ']' => self.step_var(1),
+                'c' => self.cmap = (self.cmap + 1) % self.cmaps.len(),
+                'C' => self.cmap = (self.cmap + self.cmaps.len() - 1) % self.cmaps.len(),
+                'i' => self.invert = !self.invert,
+                'r' => self.set_range_mode(match self.range_mode {
+                    RangeMode::Global => RangeMode::Frame,
+                    RangeMode::Frame => RangeMode::Manual,
+                    RangeMode::Manual => RangeMode::Global,
+                }),
+                '1'..='4' => self.transform = Transform::ALL[c as usize - '1' as usize],
+                'f' => self.flip_y = !self.flip_y,
+                's' => self.smooth = !self.smooth,
+                '+' | '=' => self.zoom_by(1.25),
+                '-' => self.zoom_by(0.8),
+                '0' => {
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                }
+                'h' => self.show_info = !self.show_info,
+                '?' => self.show_help = !self.show_help,
+                'q' => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                _ => {}
+            }
+        }
+        if before != (self.cmap, self.invert, self.transform, self.smooth, self.flip_y) {
+            self.texture_dirty = true;
         }
     }
 }
