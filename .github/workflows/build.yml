@@ -33,3 +33,37 @@ jobs:
         with:
           name: ncview-rs-${{ runner.os }}
           path: target/release/${{ matrix.exe }}
+
+  # Linux binary for older distributions (RHEL/Rocky 8, glibc 2.28), e.g. HPC
+  # systems. netCDF and HDF5 are linked statically; X11, OpenGL (Mesa) and
+  # xkbcommon are loaded from the system at run time.
+  rocky8:
+    runs-on: ubuntu-latest
+    container: rockylinux:8
+    steps:
+      - name: Build dependencies
+        run: |
+          dnf install -y dnf-plugins-core
+          dnf config-manager --set-enabled powertools
+          dnf install -y gcc gcc-c++ make cmake git perl m4 diffutils which file \
+            zlib-devel libxkbcommon-devel libX11-devel libXcursor-devel libXrandr-devel \
+            libXi-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test
+        run: cargo test --release --features static
+      - name: Build
+        run: cargo build --release --features static
+      - name: Inspect
+        run: |
+          file target/release/ncview-rs
+          ldd target/release/ncview-rs
+          objdump -T target/release/ncview-rs | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          ./target/release/ncview-rs --header tests/52_20240806_033500_flow.nc | head -5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncview-rs-rocky8-x86_64
+          path: target/release/ncview-rs
