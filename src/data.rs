@@ -25,13 +25,75 @@ pub struct DimInfo {
     pub coord: Option<Arc<Vec<f64>>>,
     pub units: Option<String>,
     pub time: Option<TimeAxis>,
+    pub geo: Option<Geo>,
+}
+
+/// A latitude or longitude axis, labelled with hemispheres (50°S, 145°E).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Geo {
+    /// `south`: the units count degrees southward (`degrees_south`).
+    Lat { south: bool },
+    /// `west`: the units count degrees westward (`degrees_west`).
+    Lon { west: bool },
+}
+
+impl Geo {
+    /// Recognise CF/udunits latitude and longitude units, falling back to the
+    /// standard name when the units are plain `degrees`.
+    pub fn detect(units: Option<&str>, standard_name: Option<&str>) -> Option<Self> {
+        let u: String = units
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        let dir = u.strip_prefix("degrees").or_else(|| u.strip_prefix("degree"));
+        match dir {
+            Some("north" | "n") => return Some(Self::Lat { south: false }),
+            Some("south" | "s") => return Some(Self::Lat { south: true }),
+            Some("east" | "e") => return Some(Self::Lon { west: false }),
+            Some("west" | "w") => return Some(Self::Lon { west: true }),
+            _ => {}
+        }
+        if dir == Some("") || u.is_empty() {
+            match standard_name {
+                Some("latitude") => return Some(Self::Lat { south: false }),
+                Some("longitude") => return Some(Self::Lon { west: false }),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn format(self, v: f64) -> String {
+        let (v, pos, neg) = match self {
+            Self::Lat { south } => (if south { -v } else { v }, "N", "S"),
+            Self::Lon { west } => {
+                // Degrees east, wrapped to (-180, 180].
+                let e = if west { -v } else { v };
+                let e = e - 360.0 * ((e + 180.0) / 360.0).ceil() + 360.0;
+                (e, "E", "W")
+            }
+        };
+        let hemi = if v > 0.0 && !(matches!(self, Self::Lon { .. }) && v == 180.0) {
+            pos
+        } else if v < 0.0 {
+            neg
+        } else {
+            ""
+        };
+        format!("{}°{hemi}", fmt_num(v.abs()))
+    }
 }
 
 impl DimInfo {
     pub fn label(&self, i: usize) -> String {
-        match (&self.coord, &self.time) {
-            (Some(c), Some(t)) if i < c.len() => t.format(c[i]),
-            (Some(c), None) if i < c.len() => format!("{} {}", fmt_num(c[i]), self.units.as_deref().unwrap_or("")),
+        match (&self.coord, &self.time, self.geo) {
+            (Some(c), Some(t), _) if i < c.len() => t.format(c[i]),
+            (Some(c), None, Some(g)) if i < c.len() => g.format(c[i]),
+            (Some(c), None, None) if i < c.len() => {
+                format!("{} {}", fmt_num(c[i]), self.units.as_deref().unwrap_or(""))
+            }
             _ => format!("{i}"),
         }
     }
@@ -297,12 +359,14 @@ impl Dataset {
             let time = units
                 .as_deref()
                 .and_then(|u| TimeAxis::parse(u, attr_string(&v, "calendar").as_deref()));
+            let geo = Geo::detect(units.as_deref(), attr_string(&v, "standard_name").as_deref());
             return DimInfo {
                 name: name.into(),
                 len,
                 coord,
                 units,
                 time,
+                geo,
             };
         }
         DimInfo {
@@ -311,6 +375,7 @@ impl Dataset {
             coord: None,
             units: None,
             time: None,
+            geo: None,
         }
     }
 
@@ -666,6 +731,28 @@ mod tests {
         assert!(s.data[1].is_nan());
         assert_eq!(s.range(), Some((1.0, 6.0)));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn geographic_labels() {
+        let lat = Geo::detect(Some("degrees_north"), None).unwrap();
+        assert_eq!(lat.format(-50.0), "50°S");
+        assert_eq!(lat.format(0.0), "0°");
+        assert_eq!(lat.format(12.5), "12.5°N");
+        let lon = Geo::detect(Some("degrees_east"), None).unwrap();
+        assert_eq!(lon.format(145.0), "145°E");
+        assert_eq!(lon.format(180.0), "180°");
+        assert_eq!(lon.format(270.0), "90°W");
+        assert_eq!(lon.format(-10.0), "10°W");
+        // udunits: degrees_west counts westward.
+        let west = Geo::detect(Some("degrees West"), None).unwrap();
+        assert_eq!(west.format(90.0), "90°W");
+        assert_eq!(
+            Geo::detect(Some("degrees"), Some("longitude")),
+            Some(Geo::Lon { west: false })
+        );
+        assert_eq!(Geo::detect(Some("degreesN"), None), Some(Geo::Lat { south: false }));
+        assert_eq!(Geo::detect(Some("m"), Some("latitude")), None);
     }
 
     #[test]
