@@ -45,8 +45,8 @@ pub struct Options {
 
 /// Keyboard shortcuts, shown by `?`.
 const SHORTCUTS: &[(&str, &str)] = &[
-    ("← / →", "Previous / next frame"),
-    ("↑ / ↓", "Previous / next index on the second free dimension"),
+    ("Left / Right", "Previous / next frame"),
+    ("Up / Down", "Previous / next index on the second free dimension"),
     ("Space", "Play / pause (Shift+Space: backwards)"),
     ("[ / ]", "Previous / next data variable"),
     ("c / C", "Next / previous colormap"),
@@ -940,6 +940,13 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_root(ui);
+    }
+}
+
+impl App {
+    /// The whole window, for either renderer (OpenGL through eframe, or the CPU one in `soft`).
+    pub fn ui_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_worker();
         self.handle_keys(&ctx);

@@ -6,6 +6,7 @@ mod app;
 mod calendar;
 mod colormap;
 mod data;
+mod soft;
 mod worker;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -15,7 +16,7 @@ use eframe::egui;
 
 /// A fast, cross-platform NetCDF viewer inspired by ncview.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, args_override_self = true)]
 struct Cli {
     /// NetCDF files (wildcards like `*.nc` are expanded). Multiple files are
     /// concatenated along the record (unlimited) dimension.
@@ -38,6 +39,10 @@ struct Cli {
     /// Use the dark theme.
     #[arg(long)]
     dark: bool,
+    /// How to draw the window. `auto` uses the CPU renderer over `ssh -X` or
+    /// when OpenGL fails, and OpenGL otherwise.
+    #[arg(long, value_enum, default_value_t = Renderer::Auto)]
+    renderer: Renderer,
 }
 
 fn main() -> ExitCode {
@@ -99,9 +104,22 @@ fn main() -> ExitCode {
         colormap: cli.colormap,
         dark: cli.dark,
     };
+    let size = [1200.0, 800.0];
+    let use_gl = match cli.renderer {
+        Renderer::Gl => true,
+        Renderer::Software => false,
+        Renderer::Auto => !display_is_remote(),
+    };
+    if !use_gl {
+        return match soft::run("ncview-rs", size, |ctx| app::App::new(ctx, opts)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        };
+    }
+
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 800.0])
+            .with_inner_size(size)
             .with_title("ncview-rs"),
         ..Default::default()
     };
@@ -111,7 +129,52 @@ fn main() -> ExitCode {
         Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, opts)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&format!("cannot start the window: {e}")),
+        // No usable OpenGL. A process gets only one window event loop, so
+        // restart ourselves with the CPU renderer.
+        Err(e) if cli.renderer == Renderer::Auto => {
+            eprintln!("ncview-rs: OpenGL unavailable ({e}); using the CPU renderer");
+            restart_with_software()
+        }
+        Err(e) => fail(&format!("cannot start the window: {e} (try --renderer software)")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Renderer {
+    /// CPU renderer when the display is forwarded (ssh -X) or OpenGL fails, OpenGL otherwise.
+    Auto,
+    /// OpenGL.
+    Gl,
+    /// CPU renderer, no OpenGL needed.
+    Software,
+}
+
+/// An X display reached over the network, such as `localhost:10.0` from `ssh -X`.
+fn display_is_remote() -> bool {
+    if !cfg!(all(unix, not(target_os = "macos"))) {
+        return false;
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return false;
+    }
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let host = display.split(':').next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('/') && host != "unix"
+}
+
+fn restart_with_software() -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return fail(&format!("cannot restart: {e}")),
+    };
+    let status = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .args(["--renderer", "software"])
+        .status();
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1).clamp(1, 255) as u8),
+        Err(e) => fail(&format!("cannot restart: {e}")),
     }
 }
 

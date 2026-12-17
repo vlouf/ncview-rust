@@ -32,7 +32,18 @@ ncview-rs [OPTIONS] [FILES]...
       --list-colormaps       List available colormaps and exit
       --header               Print an ncdump -h style header and exit (no window)
       --dark                 Use the dark theme (light is the default)
+      --renderer <MODE>      auto (default), gl or software
 ```
+
+### Remote use (`ssh -X`) and machines without OpenGL
+
+The window can be drawn two ways: with OpenGL, or with a built-in CPU renderer
+that needs no OpenGL at all. `--renderer auto` picks the CPU renderer when the
+X display is forwarded (`DISPLAY=localhost:10.0` and similar, as set by
+`ssh -X`), and falls back to it when OpenGL cannot start. Over X11 the CPU
+renderer sends only the parts of the window that changed, so moving the mouse
+or stepping through frames stays light on the network. Set
+`NCVIEW_PROFILE=1` to print per-frame timings to stderr.
 
 Wildcards such as `data_*.nc` are expanded by the program itself, so they also
 work in PowerShell and cmd. A file that cannot be opened is reported on stderr
