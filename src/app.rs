@@ -25,16 +25,6 @@ enum RangeMode {
     Manual,
 }
 
-impl RangeMode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Global => "Global",
-            Self::Frame => "Per frame",
-            Self::Manual => "Manual",
-        }
-    }
-}
-
 pub struct Options {
     pub dataset: Option<Dataset>,
     pub var: Option<String>,
@@ -56,6 +46,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("f / s", "Flip Y / smooth"),
     ("+ / - / 0", "Zoom in / out / fit"),
     ("Tab", "Show / hide the variable list"),
+    ("d", "Show / hide the display settings"),
     ("h", "File header"),
     ("Ctrl+S", "Save PNG"),
     ("? / F1", "This help"),
@@ -148,6 +139,7 @@ pub struct App {
     show_info: bool,
     show_help: bool,
     show_sidebar: bool,
+    show_display: bool,
     title: String,
 }
 
@@ -201,6 +193,7 @@ impl App {
             show_info: false,
             show_help: false,
             show_sidebar: true,
+            show_display: true,
             title: String::new(),
         };
         if let Some(ds) = opts.dataset {
@@ -494,110 +487,269 @@ impl App {
 
     // ---------------------------------------------------------------- UI
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Open…").clicked()
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            if ui.button("📂 Open").on_hover_text("Open NetCDF files").clicked()
                 && let Some(files) = rfd::FileDialog::new()
                     .add_filter("NetCDF", &["nc", "nc4", "cdf", "netcdf"])
                     .pick_files()
             {
                 self.open(ui.ctx(), files);
             }
+            if icon_toggle(ui, "☰", "Variable list (Tab)", self.show_sidebar) {
+                self.show_sidebar = !self.show_sidebar;
+            }
             ui.separator();
-            let has_anim = self.anim_dim.is_some();
-            ui.add_enabled_ui(has_anim, |ui| {
-                if ui.button("⏮").on_hover_text("First frame").clicked()
-                    && let Some(d) = self.anim_dim
-                {
-                    self.idx[d] = 0;
-                    self.request_slice();
+            if let Some(m) = &self.meta {
+                let mut files = m
+                    .paths
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if m.paths.len() > 1 {
+                    files += &format!(" +{}", m.paths.len() - 1);
                 }
-                if ui.button("◀◀").on_hover_text("Play backwards").clicked() {
-                    self.playing = -1;
+                let all: Vec<String> = m.paths.iter().map(|p| p.display().to_string()).collect();
+                ui.weak(files).on_hover_text(all.join("\n"));
+                if let Some(v) = self.var.map(|v| &m.vars[v]) {
+                    ui.weak("›");
+                    ui.strong(v.title());
+                    let dims: Vec<&str> = v.dims.iter().map(|d| d.name.as_str()).collect();
+                    ui.weak(format!("({})", dims.join(", ")));
                 }
-                if ui.button("◀").on_hover_text("Step back").clicked() {
-                    self.playing = 0;
-                    self.step(-1);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, "❓", "Keyboard shortcuts (?)") {
+                    self.show_help = !self.show_help;
                 }
-                if ui.button("⏸").on_hover_text("Pause").clicked() {
-                    self.playing = 0;
+                let dark = ui.visuals().dark_mode;
+                if icon_button(ui, if dark { "☀" } else { "🌙" }, "Switch light / dark theme") {
+                    ui.ctx()
+                        .set_theme(if dark { egui::Theme::Light } else { egui::Theme::Dark });
                 }
-                if ui.button("▶").on_hover_text("Step forward").clicked() {
-                    self.playing = 0;
-                    self.step(1);
+                ui.add_enabled_ui(self.slice.is_some(), |ui| {
+                    if icon_button(ui, "💾", "Save the current frame as PNG (Ctrl+S)") {
+                        self.save_png();
+                    }
+                });
+                ui.add_enabled_ui(self.meta.is_some(), |ui| {
+                    if icon_toggle(ui, "ℹ", "File header (h)", self.show_info) {
+                        self.show_info = !self.show_info;
+                    }
+                });
+                if icon_toggle(ui, "🎨", "Display settings (d)", self.show_display) {
+                    self.show_display = !self.show_display;
                 }
-                if ui.button("▶▶").on_hover_text("Play").clicked() {
-                    self.playing = 1;
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.delay_ms, 0..=1000)
-                        .suffix(" ms")
-                        .text("delay"),
-                );
             });
-            ui.separator();
+        });
+    }
 
-            let before = (self.cmap, self.invert, self.transform, self.smooth, self.flip_y);
+    fn display_panel(&mut self, ui: &mut egui::Ui) {
+        let before = (self.cmap, self.invert, self.transform, self.smooth, self.flip_y);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            section(ui, "Colormap");
+            let width = ui.available_width();
             egui::ComboBox::from_id_salt("cmap")
+                .width(width)
+                .height(420.0)
                 .selected_text(&self.cmaps[self.cmap].name)
                 .show_ui(ui, |ui| {
                     for (i, c) in self.cmaps.iter().enumerate() {
-                        ui.selectable_value(&mut self.cmap, i, &c.name);
+                        ui.horizontal(|ui| {
+                            if swatch(ui, c, false, Vec2::new(64.0, 14.0)).clicked() {
+                                self.cmap = i;
+                            }
+                            ui.selectable_value(&mut self.cmap, i, &c.name);
+                        });
                     }
                 });
-            ui.checkbox(&mut self.invert, "Invert");
-            egui::ComboBox::from_id_salt("xform")
-                .selected_text(self.transform.label())
-                .show_ui(ui, |ui| {
-                    for t in Transform::ALL {
-                        ui.selectable_value(&mut self.transform, t, t.label());
-                    }
-                });
-            ui.checkbox(&mut self.smooth, "Smooth");
-            ui.checkbox(&mut self.flip_y, "Flip Y");
-            if before != (self.cmap, self.invert, self.transform, self.smooth, self.flip_y) {
-                self.texture_dirty = true;
-            }
-            ui.separator();
+            swatch(ui, &self.cmaps[self.cmap], self.invert, Vec2::new(width, 14.0));
+            ui.checkbox(&mut self.invert, "Invert (i)");
 
-            ui.label("Range:");
+            section(ui, "Scaling");
+            ui.horizontal_wrapped(|ui| {
+                for (k, t) in Transform::ALL.into_iter().enumerate() {
+                    let short = t.label().split(' ').next().unwrap_or_default();
+                    ui.selectable_value(&mut self.transform, t, short)
+                        .on_hover_text(format!("{} ({})", t.label(), k + 1));
+                }
+            });
+
+            section(ui, "Range");
             let mut mode = self.range_mode;
-            egui::ComboBox::from_id_salt("rmode")
-                .selected_text(mode.label())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut mode, RangeMode::Global, RangeMode::Global.label())
-                        .on_hover_text("Sampled over up to 10 frames");
-                    ui.selectable_value(&mut mode, RangeMode::Frame, RangeMode::Frame.label());
-                    ui.selectable_value(&mut mode, RangeMode::Manual, RangeMode::Manual.label());
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut mode, RangeMode::Global, "Global")
+                    .on_hover_text("Sampled over up to 10 frames");
+                ui.selectable_value(&mut mode, RangeMode::Frame, "Frame")
+                    .on_hover_text("Fitted to the current frame");
+                ui.selectable_value(&mut mode, RangeMode::Manual, "Manual");
+            });
             self.set_range_mode(mode);
             let speed = ((self.range.1 - self.range.0).abs() / 200.0).max(1e-9);
-            let r0 = ui.add(
-                egui::DragValue::new(&mut self.range.0)
-                    .speed(speed)
-                    .custom_formatter(|v, _| fmt_num(v)),
-            );
-            ui.label("to");
-            let r1 = ui.add(
-                egui::DragValue::new(&mut self.range.1)
-                    .speed(speed)
-                    .custom_formatter(|v, _| fmt_num(v)),
-            );
-            if r0.changed() || r1.changed() {
+            let mut edited = false;
+            egui::Grid::new("range").num_columns(2).show(ui, |ui| {
+                for (name, v) in [("Min", &mut self.range.0), ("Max", &mut self.range.1)] {
+                    ui.label(name);
+                    let drag = egui::DragValue::new(v).speed(speed).custom_formatter(|v, _| fmt_num(v));
+                    edited |= ui.add_sized([ui.available_width(), 20.0], drag).changed();
+                    ui.end_row();
+                }
+            });
+            if edited {
                 self.range_mode = RangeMode::Manual;
                 self.texture_dirty = true;
             }
-            ui.separator();
-            if ui.button("ℹ Info").clicked() {
-                self.show_info = !self.show_info;
+
+            section(ui, "Image");
+            ui.checkbox(&mut self.smooth, "Smooth (s)");
+            ui.checkbox(&mut self.flip_y, "Flip Y (f)");
+        });
+        if before != (self.cmap, self.invert, self.transform, self.smooth, self.flip_y) {
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Axis pickers and sliders for the free dimensions, except the animated one
+    /// (that one lives in the transport bar).
+    fn dim_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(meta) = self.meta.clone() else { return };
+        let Some(vi) = self.var.map(|v| &meta.vars[v]) else {
+            return;
+        };
+        if vi.dims.len() < 2 {
+            return;
+        }
+        let mut axes = [self.x, self.y];
+        let mut idx_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (k, label) in ["X", "Y"].into_iter().enumerate() {
+                ui.strong(label);
+                let mut pick = axes[k];
+                egui::ComboBox::from_id_salt(label)
+                    .selected_text(&vi.dims[axes[k]].name)
+                    .show_ui(ui, |ui| {
+                        for (d, dim) in vi.dims.iter().enumerate() {
+                            ui.selectable_value(&mut pick, d, format!("{}  ({})", dim.name, dim.len));
+                        }
+                    });
+                // Picking the other axis' dimension swaps them.
+                if pick == axes[1 - k] {
+                    axes[1 - k] = axes[k];
+                }
+                axes[k] = pick;
             }
-            if ui
-                .add_enabled(self.slice.is_some(), egui::Button::new("💾 PNG"))
-                .clicked()
-            {
-                self.save_png();
+            for (d, dim) in vi.dims.iter().enumerate() {
+                if d == self.x || d == self.y || Some(d) == self.anim_dim {
+                    continue;
+                }
+                ui.separator();
+                ui.strong(&dim.name);
+                let mut i = self.idx[d];
+                if ui
+                    .add(egui::Slider::new(&mut i, 0..=dim.len.saturating_sub(1)))
+                    .changed()
+                {
+                    self.idx[d] = i;
+                    idx_changed = true;
+                }
+                ui.monospace(dim.label(self.idx[d]).trim_end());
             }
         });
+        if axes != [self.x, self.y] {
+            [self.x, self.y] = axes;
+            self.probe = None;
+            self.series = None;
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            self.axes_changed();
+        } else if idx_changed {
+            self.request_slice();
+        }
+    }
+
+    /// Media-player style controls for the animated dimension.
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        let Some(vi) = self.cur().cloned() else { return };
+        let Some(ad) = self.anim_dim else { return };
+        let len = vi.dims[ad].len;
+        let mut idx = self.idx[ad];
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            if icon_button(ui, "⏮", "First frame") {
+                self.playing = 0;
+                idx = 0;
+            }
+            if icon_button(ui, "⏪", "Previous frame (←)") {
+                self.playing = 0;
+                idx = (idx + len - 1) % len;
+            }
+            let back = if self.playing == -1 { "⏸" } else { "⏴" };
+            if icon_toggle(ui, back, "Play backwards (Shift+Space)", self.playing == -1) {
+                self.playing = if self.playing == -1 { 0 } else { -1 };
+            }
+            let fwd = if self.playing == 1 { "⏸" } else { "⏵" };
+            if icon_toggle(ui, fwd, "Play / pause (Space)", self.playing == 1) {
+                self.playing = if self.playing == 1 { 0 } else { 1 };
+            }
+            if icon_button(ui, "⏩", "Next frame (→)") {
+                self.playing = 0;
+                idx = (idx + 1) % len;
+            }
+            if icon_button(ui, "⏭", "Last frame") {
+                self.playing = 0;
+                idx = len - 1;
+            }
+            ui.separator();
+
+            let free: Vec<usize> = (0..vi.dims.len()).filter(|&d| d != self.x && d != self.y).collect();
+            let mut anim = ad;
+            if free.len() > 1 {
+                egui::ComboBox::from_id_salt("anim_dim")
+                    .selected_text(&vi.dims[ad].name)
+                    .show_ui(ui, |ui| {
+                        for &d in &free {
+                            ui.selectable_value(&mut anim, d, &vi.dims[d].name);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Dimension to animate");
+            } else {
+                ui.strong(&vi.dims[ad].name);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fps_text = |ms: u64| {
+                    1000u64
+                        .checked_div(ms)
+                        .map_or("Max".to_string(), |f| format!("{f} fps"))
+                };
+                egui::ComboBox::from_id_salt("fps")
+                    .width(70.0)
+                    .selected_text(fps_text(self.delay_ms))
+                    .show_ui(ui, |ui| {
+                        for ms in [1000, 500, 200, 100, 67, 40, 0] {
+                            ui.selectable_value(&mut self.delay_ms, ms, fps_text(ms));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Playback speed");
+                ui.monospace(format!("{}/{}", idx + 1, len));
+                ui.strong(vi.dims[ad].label(idx).trim_end());
+                ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
+                ui.add(egui::Slider::new(&mut idx, 0..=len.saturating_sub(1)).show_value(false));
+            });
+            if anim != ad {
+                self.anim_dim = Some(anim);
+                self.series_dim = anim;
+            }
+        });
+        if idx != self.idx[ad] {
+            self.idx[ad] = idx;
+            self.request_slice();
+        }
     }
 
     fn var_list(&mut self, ui: &mut egui::Ui) {
@@ -641,75 +793,13 @@ impl App {
         }
     }
 
-    fn dim_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(meta) = self.meta.clone() else { return };
-        let Some(vi) = self.var.map(|v| &meta.vars[v]) else {
-            return;
-        };
-        ui.heading(vi.title());
-        if vi.dims.len() < 2 {
-            return;
-        }
-        let mut axes = (self.x, self.y);
-        let mut idx_changed = false;
-        egui::Grid::new("dims").num_columns(4).striped(true).show(ui, |ui| {
-            ui.strong("Dim");
-            ui.strong("Size");
-            ui.strong("Axis");
-            ui.strong("Value");
-            ui.end_row();
-            for (d, dim) in vi.dims.iter().enumerate() {
-                ui.label(&dim.name);
-                ui.label(dim.len.to_string());
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(axes.0 == d, "X").clicked() && axes.1 != d {
-                        axes.0 = d;
-                    }
-                    if ui.selectable_label(axes.1 == d, "Y").clicked() && axes.0 != d {
-                        axes.1 = d;
-                    }
-                });
-                if d == self.x || d == self.y {
-                    ui.label(format!("{} … {}", dim.label(0), dim.label(dim.len - 1)));
-                } else {
-                    ui.horizontal(|ui| {
-                        let mut i = self.idx[d];
-                        let r = ui.add(egui::Slider::new(&mut i, 0..=dim.len.saturating_sub(1)).show_value(true));
-                        if r.changed() {
-                            self.idx[d] = i;
-                            idx_changed = true;
-                        }
-                        ui.label(dim.label(self.idx[d]));
-                        if self.anim_dim == Some(d) {
-                            ui.label("⟲");
-                        } else if ui.small_button("animate").clicked() {
-                            self.anim_dim = Some(d);
-                            self.series_dim = d;
-                        }
-                    });
-                }
-                ui.end_row();
-            }
-        });
-        if axes != (self.x, self.y) {
-            (self.x, self.y) = axes;
-            self.probe = None;
-            self.series = None;
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
-            self.axes_changed();
-        } else if idx_changed {
-            self.request_slice();
-        }
-    }
-
     fn image_view(&mut self, ui: &mut egui::Ui) {
         let Some((key, s)) = self.slice.clone() else {
             ui.centered_and_justified(|ui| {
                 if self.pending.is_some() || (self.worker.is_some() && self.meta.is_none()) {
                     ui.spinner();
                 } else {
-                    ui.label("Open a NetCDF file (📂 Open… or pass files on the command line)");
+                    ui.label("Open a NetCDF file (📂 Open or pass files on the command line)");
                 }
             });
             return;
@@ -954,25 +1044,14 @@ impl App {
         self.update_texture(&ctx);
         self.update_title(&ctx);
 
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::top("header").show(ui, |ui| self.header(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(e) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
-                } else if let Some(m) = &self.meta {
-                    let files = m
-                        .paths
-                        .iter()
-                        .filter_map(|p| p.file_name())
-                        .map(|f| f.to_string_lossy())
-                        .collect::<Vec<_>>();
-                    ui.weak(files.join(", "));
-                    ui.separator();
+                } else {
                     ui.monospace(&self.hover);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("? for shortcuts");
-                });
             });
         });
         if self.show_sidebar {
@@ -982,6 +1061,12 @@ impl App {
                 .min_size(160.0)
                 .show(ui, |ui| self.var_list(ui));
         }
+        if self.show_display && self.meta.is_some() {
+            egui::Panel::right("display")
+                .resizable(false)
+                .exact_size(220.0)
+                .show(ui, |ui| self.display_panel(ui));
+        }
 
         let one_d = self.cur().is_some_and(|v| v.dims.len() == 1);
         if self.series.is_some() && !one_d {
@@ -990,9 +1075,11 @@ impl App {
                 .default_size(220.0)
                 .show(ui, |ui| self.plot_panel(ui));
         }
+        if self.anim_dim.is_some() {
+            egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            self.dim_controls(ui);
-            ui.separator();
+            self.dim_strip(ui);
             if one_d {
                 self.plot_panel(ui);
             } else {
@@ -1171,6 +1258,7 @@ impl App {
                     self.pan = Vec2::ZERO;
                 }
                 'h' => self.show_info = !self.show_info,
+                'd' => self.show_display = !self.show_display,
                 '?' => self.show_help = !self.show_help,
                 'q' => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 _ => {}
@@ -1180,4 +1268,48 @@ impl App {
             self.texture_dirty = true;
         }
     }
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
+    icon_toggle(ui, icon, tip, false)
+}
+
+/// A square, frameless icon button; `on` draws it highlighted.
+fn icon_toggle(ui: &mut egui::Ui, icon: &str, tip: &str, on: bool) -> bool {
+    let text = egui::RichText::new(icon).size(16.0);
+    ui.add(egui::Button::selectable(on, text).min_size(Vec2::splat(28.0)))
+        .on_hover_text(tip)
+        .clicked()
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(title.to_uppercase()).small().strong().weak());
+    ui.add_space(2.0);
+}
+
+/// The colormap as a horizontal gradient.
+fn swatch(ui: &mut egui::Ui, c: &Colormap, invert: bool, size: Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter_at(rect);
+    let n = c.colors.len().clamp(1, 64);
+    for k in 0..n {
+        let t = k as f32 / (n.max(2) - 1) as f32;
+        let t = if invert { 1.0 - t } else { t };
+        let [r, g, b] = c.colors[((t * (c.colors.len() - 1) as f32).round() as usize).min(c.colors.len() - 1)];
+        let x0 = rect.left() + rect.width() * k as f32 / n as f32;
+        let x1 = rect.left() + rect.width() * (k + 1) as f32 / n as f32 + 0.5;
+        painter.rect_filled(
+            Rect::from_x_y_ranges(x0..=x1, rect.y_range()),
+            0.0,
+            Color32::from_rgb(r, g, b),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        2.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    resp
 }

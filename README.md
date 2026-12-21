@@ -16,7 +16,8 @@ when built with `--features static`.
 - Includes all 24 ncview colormaps, and loads user `.ncmap` files from `$NCVIEWBASE`, `~/.ncview` or `--colormap-dir`
 - Colour range modes: global (sampled over up to 10 frames), per frame, or manual. Linear/low/high/log scaling, invert, nearest or smooth display
 - Mouse-wheel zoom, drag to pan, double-click to reset. Hovering shows coordinates and the value under the cursor
-- Animation along any dimension: play forwards or backwards, step, adjustable delay. Keys: Space, ←, →
+- Animation along any dimension from a transport bar under the image: play forwards or backwards, step, jump to first/last, adjustable speed (fps). Keys: Space, ←, →
+- Display settings (colormap with gradient previews, scaling, colour range, smoothing, flip) sit in a side panel that can be hidden; light/dark theme toggle in the header
 - Clicking a point shows a profile plot along a chosen dimension, with dates on time axes. 1D variables are plotted directly
 - An `ncdump -h`-style file info window, and PNG export of the current frame
 - File reads run on a background thread, so the UI never blocks. Recently viewed frames are kept in a 256 MB in-memory cache
@@ -65,6 +66,7 @@ opens the highest-rank data variable, never a coordinate or bounds variable.
 | f / s | Flip Y / smooth |
 | + / - / 0 | Zoom in / out / fit |
 | Tab | Show / hide the variable list |
+| d | Show / hide the display settings panel |
 | h | File header |
 | Ctrl+S | Save PNG |
 | ? or F1 | Shortcut help |
