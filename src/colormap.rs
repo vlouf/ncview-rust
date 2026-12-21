@@ -15,9 +15,31 @@ macro_rules! builtin {
 }
 
 const BUILTIN: &[(&str, &str)] = builtin!(
-    "default", "detail", "ssec", "bright", "banded", "rainbow", "jet", "jaisnb", "jaisnc", "jaisnd", "jaison",
-    "jaisn2", "manga", "roullet", "helix", "helix2", "hotres", "3gauss", "3saw", "extrema", "blu_red", "blue_red",
-    "wheel", "bw",
+    "default",
+    "detail",
+    "ssec",
+    "bright",
+    "banded",
+    "rainbow",
+    "jet",
+    "jaisnb",
+    "jaisnc",
+    "jaisnd",
+    "jaison",
+    "jaisn2",
+    "manga",
+    "roullet",
+    "helix",
+    "helix2",
+    "hotres",
+    "3gauss",
+    "3saw",
+    "extrema",
+    "blu_red",
+    "blue_red",
+    "wheel",
+    "bw",
+    "HomeyerRainbow",
 );
 
 /// Parse ncview's `.ncmap` format: one "r g b" triple (0-255) per line.

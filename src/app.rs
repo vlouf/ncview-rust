@@ -144,6 +144,8 @@ pub struct App {
     show_help: bool,
     show_sidebar: bool,
     show_display: bool,
+    /// Touchpad scroll over a slider not yet turned into a whole step.
+    wheel_acc: f32,
     title: String,
 }
 
@@ -199,6 +201,7 @@ impl App {
             show_help: false,
             show_sidebar: true,
             show_display: true,
+            wheel_acc: 0.0,
             title: String::new(),
         };
         if let Some(ds) = opts.dataset {
@@ -661,10 +664,9 @@ impl App {
                 ui.separator();
                 ui.strong(&dim.name);
                 let mut i = self.idx[d];
-                if ui
-                    .add(egui::Slider::new(&mut i, 0..=dim.len.saturating_sub(1)))
-                    .changed()
-                {
+                let r = ui.add(egui::Slider::new(&mut i, 0..=dim.len.saturating_sub(1)));
+                wheel_step(ui, &r, &mut self.wheel_acc, &mut i, dim.len);
+                if i != self.idx[d] {
                     self.idx[d] = i;
                     idx_changed = true;
                 }
@@ -752,7 +754,10 @@ impl App {
                 ui.monospace(format!("{}/{}", idx + 1, len));
                 ui.strong(vi.dims[ad].label(idx).trim_end());
                 ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(60.0);
-                ui.add(egui::Slider::new(&mut idx, 0..=len.saturating_sub(1)).show_value(false));
+                let r = ui.add(egui::Slider::new(&mut idx, 0..=len.saturating_sub(1)).show_value(false));
+                if wheel_step(ui, &r, &mut self.wheel_acc, &mut idx, len) {
+                    self.playing = 0;
+                }
             });
             if anim != ad {
                 self.anim_dim = Some(anim);
@@ -1403,4 +1408,79 @@ fn swatch(ui: &mut egui::Ui, c: &Colormap, invert: bool, size: Vec2) -> egui::Re
         egui::StrokeKind::Inside,
     );
     resp
+}
+
+/// Touchpad scroll distance (points) per slider step.
+const WHEEL_POINTS_PER_STEP: f32 = 24.0;
+
+/// Steps an index slider with the mouse wheel while the pointer is over it:
+/// scrolling up or right moves forwards. Returns whether `idx` changed.
+fn wheel_step(ui: &egui::Ui, resp: &egui::Response, acc: &mut f32, idx: &mut usize, len: usize) -> bool {
+    if !resp.contains_pointer() || len == 0 {
+        return false;
+    }
+    let events = ui.input(|i| i.events.clone());
+    let mut steps = 0;
+    for e in &events {
+        if let egui::Event::MouseWheel { unit, delta, .. } = e {
+            steps += wheel_steps(*unit, *delta, acc);
+        }
+    }
+    if steps == 0 {
+        return false;
+    }
+    let new = (*idx as i64 + steps).clamp(0, len as i64 - 1) as usize;
+    let changed = new != *idx;
+    *idx = new;
+    changed
+}
+
+/// Whole steps for one wheel event. Notched wheels step once per line; smooth
+/// (point) scrolling is accumulated in `acc`.
+fn wheel_steps(unit: egui::MouseWheelUnit, delta: Vec2, acc: &mut f32) -> i64 {
+    let d = delta.y + delta.x;
+    match unit {
+        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+            *acc = 0.0;
+            if d == 0.0 {
+                0
+            } else {
+                d.signum() as i64 * (d.abs().round() as i64).max(1)
+            }
+        }
+        egui::MouseWheelUnit::Point => {
+            *acc += d;
+            let n = (*acc / WHEEL_POINTS_PER_STEP).trunc();
+            *acc -= n * WHEEL_POINTS_PER_STEP;
+            n as i64
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::MouseWheelUnit::{Line, Point};
+
+    #[test]
+    fn wheel_lines_step_once_per_notch() {
+        let mut acc = 0.0;
+        assert_eq!(wheel_steps(Line, Vec2::new(0.0, 1.0), &mut acc), 1);
+        assert_eq!(wheel_steps(Line, Vec2::new(0.0, -2.0), &mut acc), -2);
+        assert_eq!(wheel_steps(Line, Vec2::new(0.0, 0.3), &mut acc), 1);
+    }
+
+    #[test]
+    fn touchpad_scroll_accumulates() {
+        let mut acc = 0.0;
+        let mut total = 0;
+        for _ in 0..10 {
+            total += wheel_steps(Point, Vec2::new(0.0, 6.0), &mut acc);
+        }
+        assert_eq!(total, 2); // 60 points
+        for _ in 0..10 {
+            total += wheel_steps(Point, Vec2::new(0.0, -6.0), &mut acc);
+        }
+        assert_eq!(total, 0);
+    }
 }

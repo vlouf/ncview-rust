@@ -13,9 +13,9 @@ when built with `--features static`.
 - Variables are grouped by their dimensions. Any two dimensions can be the X/Y axes, and the other dimensions get sliders
 - Handles CF metadata: `scale_factor`/`add_offset`, `_FillValue`/`missing_value` (with ncview's per-type default fill values), and `valid_min`/`valid_max`/`valid_range`
 - Decodes CF time axes (`<unit> since <date>`) for the `standard`/`gregorian`, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day` and `360_day` calendars
-- Includes all 24 ncview colormaps, and loads user `.ncmap` files from `$NCVIEWBASE`, `~/.ncview` or `--colormap-dir`
+- Includes all 24 ncview colormaps plus `HomeyerRainbow` from cmweather (Py-ART), and loads user `.ncmap` files from `$NCVIEWBASE`, `~/.ncview` or `--colormap-dir`
 - Colour range modes: global (sampled over up to 10 frames), per frame, or manual. Linear/low/high/log scaling, invert. Nearest, bilinear or bicubic display; interpolation is done on the data values before the colormap (like matplotlib's `interpolation_stage="data"`), so colours stay on the colormap and missing values keep hard edges
-- Mouse-wheel zoom, drag to pan, double-click to reset. Hovering shows coordinates and the value under the cursor
+- Mouse-wheel zoom, drag to pan, double-click to reset. The wheel over a dimension slider steps it (up or right: forwards). Hovering shows coordinates and the value under the cursor
 - Animation along any dimension from a transport bar under the image: play forwards or backwards, step, jump to first/last, adjustable speed (fps). Keys: Space, ←, →
 - Display settings (colormap with gradient previews, scaling, colour range, interpolation, flip) sit in a side panel that can be hidden; light/dark theme toggle in the header
 - Clicking a point shows a profile plot along a chosen dimension, with dates on time axes. 1D variables are plotted directly
