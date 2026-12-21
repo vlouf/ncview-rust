@@ -6,6 +6,7 @@ mod app;
 mod calendar;
 mod colormap;
 mod data;
+mod resample;
 mod soft;
 mod worker;
 

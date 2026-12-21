@@ -14,10 +14,10 @@ when built with `--features static`.
 - Handles CF metadata: `scale_factor`/`add_offset`, `_FillValue`/`missing_value` (with ncview's per-type default fill values), and `valid_min`/`valid_max`/`valid_range`
 - Decodes CF time axes (`<unit> since <date>`) for the `standard`/`gregorian`, `proleptic_gregorian`, `julian`, `noleap`/`365_day`, `all_leap`/`366_day` and `360_day` calendars
 - Includes all 24 ncview colormaps, and loads user `.ncmap` files from `$NCVIEWBASE`, `~/.ncview` or `--colormap-dir`
-- Colour range modes: global (sampled over up to 10 frames), per frame, or manual. Linear/low/high/log scaling, invert, nearest or smooth display
+- Colour range modes: global (sampled over up to 10 frames), per frame, or manual. Linear/low/high/log scaling, invert. Nearest, bilinear or bicubic display; interpolation is done on the data values before the colormap (like matplotlib's `interpolation_stage="data"`), so colours stay on the colormap and missing values keep hard edges
 - Mouse-wheel zoom, drag to pan, double-click to reset. Hovering shows coordinates and the value under the cursor
 - Animation along any dimension from a transport bar under the image: play forwards or backwards, step, jump to first/last, adjustable speed (fps). Keys: Space, ←, →
-- Display settings (colormap with gradient previews, scaling, colour range, smoothing, flip) sit in a side panel that can be hidden; light/dark theme toggle in the header
+- Display settings (colormap with gradient previews, scaling, colour range, interpolation, flip) sit in a side panel that can be hidden; light/dark theme toggle in the header
 - Clicking a point shows a profile plot along a chosen dimension, with dates on time axes. 1D variables are plotted directly
 - An `ncdump -h`-style file info window, and PNG export of the current frame
 - File reads run on a background thread, so the UI never blocks. Recently viewed frames are kept in a 256 MB in-memory cache
@@ -63,7 +63,7 @@ opens the highest-rank data variable, never a coordinate or bounds variable.
 | i | Invert colormap |
 | r | Cycle range mode: global, per frame, manual |
 | 1 2 3 4 | Linear, low, high, log scaling |
-| f / s | Flip Y / smooth |
+| f / s | Flip Y / cycle interpolation (nearest, bilinear, bicubic) |
 | + / - / 0 | Zoom in / out / fit |
 | Tab | Show / hide the variable list |
 | d | Show / hide the display settings panel |

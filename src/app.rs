@@ -11,6 +11,7 @@ use egui_plot::{Line, Plot};
 use crate::{
     colormap::{Colormap, Mapper, Transform},
     data::{Dataset, Slice, VarInfo, VarKind, default_var, fmt_num},
+    resample::{Field, Interp},
     worker::{Meta, Request, Response, SliceKey, Worker},
 };
 
@@ -43,7 +44,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("i", "Invert colormap"),
     ("r", "Cycle range mode: global, per frame, manual"),
     ("1 2 3 4", "Linear, low, high, log scaling"),
-    ("f / s", "Flip Y / smooth"),
+    ("f / s", "Flip Y / interpolation: nearest, bilinear, bicubic"),
     ("+ / - / 0", "Zoom in / out / fit"),
     ("Tab", "Show / hide the variable list"),
     ("d", "Show / hide the display settings"),
@@ -114,7 +115,7 @@ pub struct App {
     range: (f64, f64),
     /// The next slice sets the range (new variable or axes, before the scan lands).
     range_from_next: bool,
-    smooth: bool,
+    interp: Interp,
     flip_y: bool,
 
     slice: Option<(SliceKey, Arc<Slice>)>,
@@ -124,6 +125,9 @@ pub struct App {
     cache_bytes: usize,
     texture: Option<TextureHandle>,
     texture_dirty: bool,
+    /// Interpolated view of the visible part of the image at screen resolution,
+    /// with the image and visible rectangles it was made for.
+    view_tex: Option<(TextureHandle, Rect, Rect)>,
 
     zoom: f32,
     pan: Vec2,
@@ -172,7 +176,7 @@ impl App {
             range_mode: RangeMode::Global,
             range: (0.0, 1.0),
             range_from_next: true,
-            smooth: false,
+            interp: Interp::Nearest,
             flip_y: true,
             slice: None,
             pending: None,
@@ -181,6 +185,7 @@ impl App {
             cache_bytes: 0,
             texture: None,
             texture_dirty: false,
+            view_tex: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
             hover: String::new(),
@@ -422,11 +427,14 @@ impl App {
         self.texture_dirty = false;
         let Some((_, s)) = &self.slice else { return };
         let img = self.render_rgb(s);
-        let opts = if self.smooth {
-            TextureOptions::LINEAR
-        } else {
+        // Only drawn directly when no interpolated view applies: then cells are at
+        // most one screen pixel, and LINEAR is the better minifier.
+        let opts = if self.interp == Interp::Nearest {
             TextureOptions::NEAREST
+        } else {
+            TextureOptions::LINEAR
         };
+        self.view_tex = None;
         match &mut self.texture {
             Some(t) => t.set(img, opts),
             None => self.texture = Some(ctx.load_texture("field", img, opts)),
@@ -547,7 +555,7 @@ impl App {
     }
 
     fn display_panel(&mut self, ui: &mut egui::Ui) {
-        let before = (self.cmap, self.invert, self.transform, self.smooth, self.flip_y);
+        let before = (self.cmap, self.invert, self.transform, self.interp, self.flip_y);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             section(ui, "Colormap");
@@ -604,10 +612,15 @@ impl App {
             }
 
             section(ui, "Image");
-            ui.checkbox(&mut self.smooth, "Smooth (s)");
+            ui.horizontal(|ui| {
+                for m in Interp::ALL {
+                    ui.selectable_value(&mut self.interp, m, m.label())
+                        .on_hover_text("Interpolation of data values (s)");
+                }
+            });
             ui.checkbox(&mut self.flip_y, "Flip Y (f)");
         });
-        if before != (self.cmap, self.invert, self.transform, self.smooth, self.flip_y) {
+        if before != (self.cmap, self.invert, self.transform, self.interp, self.flip_y) {
             self.texture_dirty = true;
         }
     }
@@ -840,12 +853,13 @@ impl App {
 
         let img_rect = Rect::from_center_size(area.center() + self.pan, fit * self.zoom);
         painter.rect_filled(area, 0.0, ui.visuals().extreme_bg_color);
-        painter.with_clip_rect(area).image(
-            tex.id(),
-            img_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        match self.interpolated_view(ui.ctx(), &s, img_rect, area) {
+            Some((t, vis)) => painter.image(t, vis, full_uv, Color32::WHITE),
+            None => painter
+                .with_clip_rect(area)
+                .image(tex.id(), img_rect, full_uv, Color32::WHITE),
+        };
         if s.range().is_none() {
             let vi = &self.vars()[key.var];
             let at: Vec<String> = vi
@@ -919,6 +933,83 @@ impl App {
         }
 
         self.colorbar(ui, bar_h);
+    }
+
+    /// Texture of the visible part of `img_rect`, interpolated in data space at
+    /// screen resolution, or `None` when the plain cell texture should be drawn
+    /// (nearest mode, or cells no bigger than a screen pixel).
+    fn interpolated_view(
+        &mut self,
+        ctx: &egui::Context,
+        s: &Slice,
+        img_rect: Rect,
+        area: Rect,
+    ) -> Option<(egui::TextureId, Rect)> {
+        let ppp = ctx.pixels_per_point();
+        let vis = img_rect.intersect(area);
+        let cell = img_rect.size() * ppp / Vec2::new(s.nx as f32, s.ny as f32);
+        if self.interp == Interp::Nearest || !vis.is_positive() || cell.max_elem() <= 1.0 {
+            self.view_tex = None;
+            return None;
+        }
+        if let Some((t, r, v)) = &self.view_tex
+            && *r == img_rect
+            && *v == vis
+        {
+            return Some((t.id(), vis));
+        }
+        const MAX_SIDE: f32 = 4096.0;
+        let w = (vis.width() * ppp).round().clamp(1.0, MAX_SIDE) as usize;
+        let h = (vis.height() * ppp).round().clamp(1.0, MAX_SIDE) as usize;
+        let img = self.render_view(s, img_rect, vis, w, h);
+        match &mut self.view_tex {
+            Some((t, r, v)) => {
+                t.set(img, TextureOptions::NEAREST);
+                (*r, *v) = (img_rect, vis);
+            }
+            None => {
+                let t = ctx.load_texture("field-view", img, TextureOptions::NEAREST);
+                self.view_tex = Some((t, img_rect, vis));
+            }
+        }
+        self.view_tex.as_ref().map(|(t, _, _)| (t.id(), vis))
+    }
+
+    fn render_view(&self, s: &Slice, img_rect: Rect, vis: Rect, w: usize, h: usize) -> ColorImage {
+        let m = self.mapper();
+        let field = Field {
+            data: &s.data,
+            nx: s.nx,
+            ny: s.ny,
+        };
+        let (mode, flip) = (self.interp, self.flip_y);
+        // Output pixel centre -> continuous cell-centre coordinates.
+        let sx = s.nx as f32 / img_rect.width();
+        let sy = s.ny as f32 / img_rect.height();
+        let x_of = |px: usize| (vis.left() - img_rect.left() + (px as f32 + 0.5) * vis.width() / w as f32) * sx - 0.5;
+        let y_of = |py: usize| {
+            let r = (vis.top() - img_rect.top() + (py as f32 + 0.5) * vis.height() / h as f32) * sy - 0.5;
+            if flip { s.ny as f32 - 1.0 - r } else { r }
+        };
+        let xs: Vec<f32> = (0..w).map(x_of).collect();
+        let mut px = vec![Color32::BLACK; w * h];
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|sc| {
+            for (c, chunk) in px.chunks_mut(rows_per * w).enumerate() {
+                let (m, field, xs, y_of) = (&m, &field, &xs, &y_of);
+                sc.spawn(move || {
+                    for (k, row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_of(c * rows_per + k);
+                        for (p, &x) in row.iter_mut().zip(xs) {
+                            let [r, g, b] = m.color(field.sample(x, y, mode));
+                            *p = Color32::from_rgb(r, g, b);
+                        }
+                    }
+                });
+            }
+        });
+        ColorImage::new([w, h], px)
     }
 
     fn request_probe(&self) {
@@ -1235,7 +1326,7 @@ impl App {
         if mods.command {
             return; // Ctrl+<letter> is a shortcut, not text.
         }
-        let before = (self.cmap, self.invert, self.transform, self.smooth, self.flip_y);
+        let before = (self.cmap, self.invert, self.transform, self.interp, self.flip_y);
         for c in text.chars() {
             match c {
                 '[' => self.step_var(-1),
@@ -1250,7 +1341,7 @@ impl App {
                 }),
                 '1'..='4' => self.transform = Transform::ALL[c as usize - '1' as usize],
                 'f' => self.flip_y = !self.flip_y,
-                's' => self.smooth = !self.smooth,
+                's' => self.interp = self.interp.next(),
                 '+' | '=' => self.zoom_by(1.25),
                 '-' => self.zoom_by(0.8),
                 '0' => {
@@ -1264,7 +1355,7 @@ impl App {
                 _ => {}
             }
         }
-        if before != (self.cmap, self.invert, self.transform, self.smooth, self.flip_y) {
+        if before != (self.cmap, self.invert, self.transform, self.interp, self.flip_y) {
             self.texture_dirty = true;
         }
     }
